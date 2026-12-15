@@ -18,12 +18,12 @@ from pathlib import Path
 
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QComboBox, QFrame,
-    QStackedWidget, QProgressBar, QShortcut, QSizePolicy, QWidget
+    QStackedWidget, QProgressBar, QShortcut, QSizePolicy, QWidget, QMessageBox
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtGui import QPixmap, QKeySequence
 
-from core.classify_review import ClassifyReviewStore, OK, RELABEL, REJECT
+from core.classify_review import ClassifyReviewStore, OK, RELABEL, REJECT, DELETE
 from core.layout import DatasetLayout
 from ui.theme import PALETTE
 
@@ -39,6 +39,7 @@ _STATE_STYLE = {
     "selected": (PALETTE["teal"], "#eef0ff"),
     "relabel":  ("#f79009", "#fffaeb"),
     "reject":   ("#f04438", "#fef3f2"),
+    "delete":   ("#7a271a", "#fee4e2"),
 }
 
 
@@ -82,7 +83,7 @@ class ThumbCell(QFrame):
         self.cap.setText(caption)
         self.cap.setStyleSheet(
             "font-size: 12px; font-weight: 600; background: transparent; color: %s;"
-            % ("#b42318" if state == "reject" else "#b54708" if state == "relabel" else PALETTE["text"])
+            % ("#b42318" if state in ("reject", "delete") else "#b54708" if state == "relabel" else PALETTE["text"])
         )
 
     def mousePressEvent(self, e):
@@ -104,7 +105,7 @@ class ClassifyReviewDialog(QDialog):
         self.filter_cls: str | None = None
         self.queue: list[Path] = []          # pending crops of the current filter; the head is on screen
         self.page: list[Path] = []           # grid: crops on screen
-        self.decisions: dict[int, tuple] = {}    # grid: tile index -> ("relabel", cls) | ("reject",)
+        self.decisions: dict[int, tuple] = {}    # grid: tile index -> ("relabel", cls) | ("reject",) | ("delete",)
         self.selected: set[int] = set()
         self.cells: list[ThumbCell] = []
         self.tile_side = 140                 # follows the window size (see _fit_tiles)
@@ -165,6 +166,14 @@ class ClassifyReviewDialog(QDialog):
         self.lbl_stats = QLabel()
         self.lbl_stats.setStyleSheet(f"color: {PALETTE['muted']}; font-size: 12px;")
         prog.addWidget(self.lbl_stats)
+        self.btn_purge = QPushButton()
+        self.btn_purge.setProperty("class", "DangerButton")
+        self.btn_purge.setFocusPolicy(Qt.NoFocus)
+        self.btn_purge.setCursor(Qt.PointingHandCursor)
+        self.btn_purge.setToolTip("Remove the images marked 'delete' from the disk for good")
+        self.btn_purge.clicked.connect(lambda _=False: self._purge(ask=True))
+        self.btn_purge.hide()
+        prog.addWidget(self.btn_purge)
         root.addLayout(prog)
 
         self.lbl_help = QLabel()
@@ -226,11 +235,13 @@ class ClassifyReviewDialog(QDialog):
         self.btn_undo = self._action_button("Undo  (Ctrl+Z)", "SecondaryNavButton", self._undo)
         self.btn_skip = self._action_button("Skip  (S)", "SecondaryNavButton", self._skip)
         self.btn_reject = self._action_button("Unusable  (X)", "DangerButton", self._reject)
+        self.btn_delete = self._action_button("Delete  (Del)", "DangerButton", self._delete)
         self.btn_primary = self._action_button("Confirm page  (Enter)", "PrimaryButton", self._primary)
         act.addWidget(self.btn_undo)
         act.addStretch(1)
         act.addWidget(self.btn_skip)
         act.addWidget(self.btn_reject)
+        act.addWidget(self.btn_delete)
         act.addWidget(self.btn_primary)
         root.addLayout(act)
 
@@ -311,7 +322,8 @@ class ClassifyReviewDialog(QDialog):
                 QShortcut(QKeySequence(k), self, activated=slot)
 
         sc(["Return", "Enter", "Space", "Y"], self._primary)
-        sc(["X", "Delete"], self._reject)
+        sc("X", self._reject)
+        sc(["Delete", "D"], self._delete)
         sc("S", self._skip)
         sc("Ctrl+Z", self._undo)
         sc("G", self._toggle_mode)
@@ -417,7 +429,8 @@ class ClassifyReviewDialog(QDialog):
         scope = f"“{self.filter_cls}”" if self.filter_cls else "all classes"
         self.done_label.setText(
             f"✓  Nothing left to review in {scope}\n\n"
-            f"Totals so far:   {st['ok']} confirmed   ·   {st['relabeled']} relabeled   ·   {st['rejected']} unusable"
+            f"Totals so far:   {st['ok']} confirmed   ·   {st['relabeled']} relabeled   ·   "
+            f"{st['rejected']} unusable   ·   {st['deleted']} deleted"
         )
         self._update_controls()
 
@@ -448,8 +461,10 @@ class ClassifyReviewDialog(QDialog):
         self.prog.setMaximum(max(1, st["total"]))
         self.prog.setValue(st["reviewed"])
         self.lbl_stats.setText(
-            f"{st['reviewed']} / {st['total']} reviewed   ·   ✓ {st['ok']}   ↔ {st['relabeled']}   ✕ {st['rejected']}"
+            f"{st['reviewed']} / {st['total']} reviewed   ·   ✓ {st['ok']}   ↔ {st['relabeled']}   ✕ {st['rejected']}   🗑 {st['deleted']}"
         )
+        self.btn_purge.setVisible(st["deleted"] > 0)
+        self.btn_purge.setText(f"Delete {st['deleted']} file(s) permanently")
         # class filter with live pending counts
         self.cmb_filter.blockSignals(True)
         self.cmb_filter.clear()
@@ -464,11 +479,11 @@ class ClassifyReviewDialog(QDialog):
         if self.mode == "grid":
             self.lbl_help.setText(
                 "Click the crops that are in the <b>wrong class</b>, then press the number of the correct class "
-                "(<b>X</b> = unusable). <b>Enter</b> confirms every other crop on this page as correct."
+                "(<b>X</b> = unusable, <b>Del</b> = delete). <b>Enter</b> confirms every other crop on this page as correct."
             )
         else:
             self.lbl_help.setText(
-                "Press the number of the correct class. <b>Space</b> keeps the current label, <b>X</b> = unusable."
+                "Press the number of the correct class. <b>Space</b> keeps the current label, <b>X</b> = unusable, <b>Del</b> = delete."
             )
         self.lbl_help.setTextFormat(Qt.RichText)
 
@@ -478,9 +493,11 @@ class ClassifyReviewDialog(QDialog):
         self.btn_undo.setEnabled(self.store.can_undo())
         self.btn_skip.setEnabled(has and len(self.queue) > (len(self.page) if grid else 1))
         self.btn_reject.setEnabled(has)
+        self.btn_delete.setEnabled(has)
         self.btn_primary.setEnabled(has)
         self.btn_primary.setText("Confirm page  (Enter)" if grid else "Label is correct  (Space)")
         self.btn_reject.setText("Unusable selected  (X)" if grid else "Unusable  (X)")
+        self.btn_delete.setText("Delete selected  (Del)" if grid else "Delete  (Del)")
         self.lbl_grid_size.setVisible(grid)
         self.cmb_grid.setVisible(grid)
         for b in self.class_buttons:
@@ -532,7 +549,7 @@ class ClassifyReviewDialog(QDialog):
         elif dec[0] == RELABEL:
             state, cap = "relabel", f"{path.parent.name}  →  {dec[1]}"
         else:
-            state, cap = "reject", "✕  unusable"
+            state, cap = ("delete", "🗑  delete") if dec[0] == DELETE else ("reject", "✕  unusable")
         self.cells[idx].set_state(state, cap)
 
     def _select_all(self):
@@ -578,13 +595,20 @@ class ClassifyReviewDialog(QDialog):
             self._refresh_tile(i)
 
     def _reject(self):
+        self._mark(REJECT)
+
+    def _delete(self):
+        self._mark(DELETE)
+
+    def _mark(self, kind: str):
+        """Unusable (kept aside) or delete (staged, purged later): the selected crops / the current crop."""
         if not self.queue:
             return
         if self.mode == "single":
-            self._commit([(self.queue[0], REJECT)], consumed=1)
+            self._commit([(self.queue[0], kind)], consumed=1)
             return
         for i in sorted(self.selected):
-            self.decisions[i] = (REJECT,)
+            self.decisions[i] = (kind,)
         touched = sorted(self.selected)
         self.selected.clear()
         for i in touched:
@@ -604,7 +628,7 @@ class ClassifyReviewDialog(QDialog):
             elif d[0] == RELABEL:
                 decs.append((path, RELABEL, d[1]))
             else:
-                decs.append((path, REJECT))
+                decs.append((path, d[0]))        # reject or delete
         self._commit(decs, consumed=len(self.page))
 
     def _skip(self):
@@ -628,6 +652,31 @@ class ClassifyReviewDialog(QDialog):
         self.queue = restored + [p for p in self.queue if p not in back]
         self._render()
 
-    def closeEvent(self, e):
+    def _purge(self, ask: bool = True) -> bool:
+        n = self.store.deleted_count()
+        if not n:
+            return True
+        if ask:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("Delete permanently?")
+            box.setText(f"Permanently delete {n} image(s) you marked for deletion?")
+            box.setInformativeText(
+                "This cannot be undone.\nChoose 'Keep for now' to leave them in classify/_deleted/ "
+                "(they are ignored by Split and Train) and decide later."
+            )
+            yes = box.addButton("Delete permanently", QMessageBox.DestructiveRole)
+            box.addButton("Keep for now", QMessageBox.RejectRole)
+            box.exec_()
+            if box.clickedButton() != yes:
+                return False
+        self.store.purge_deleted()
+        self._refresh_header()
+        self._update_controls()
+        return True
+
+    def done(self, result: int):
+        """Runs for Esc, the close button and accept: save progress, then offer to purge the deleted files."""
         self.store.save()
-        super().closeEvent(e)
+        self._purge(ask=True)
+        super().done(result)

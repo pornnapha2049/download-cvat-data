@@ -10,7 +10,9 @@ and the folder name IS the label. Reviewing therefore means moving files, and ev
     ok        the crop really belongs to the class it sits in
     relabel   the crop belongs to another class      -> moved to <sub>/<new class>/
     reject    the crop is unusable (blur, wrong crop) -> moved to classify/_rejected/<class>/
-              (never deleted, so it can be restored with undo; the splitter / trainer ignore it)
+              (kept aside, so it can be restored; the splitter / trainer ignore it)
+    delete    the crop is not wanted at all            -> moved to classify/_deleted/<class>/ first, so Ctrl+Z
+              still works; purge_deleted() then removes those files for good (the dialog asks first)
 
 Progress is kept in <data>/classify/review.json so a review can be stopped and resumed. Every batch of
 decisions can be undone. This module has no GUI code.
@@ -27,9 +29,10 @@ from pathlib import Path
 from core.layout import DatasetLayout, IMAGE_EXTS, SPLITS
 
 REJECTED_DIR = "_rejected"
+DELETED_DIR = "_deleted"
 STATE_FILE = "review.json"
 
-OK, RELABEL, REJECT = "ok", "relabel", "reject"
+OK, RELABEL, REJECT, DELETE = "ok", "relabel", "reject", "delete"
 
 
 class ClassifyReviewStore:
@@ -57,6 +60,7 @@ class ClassifyReviewStore:
         """Forget entries whose crop no longer exists (the folder was re-cropped or cleared)."""
         existing = {p.name for paths in self.crops_by_class().values() for p in paths}
         existing |= {p.name for paths in self.rejected_by_class().values() for p in paths}
+        existing |= {p.name for paths in self.deleted_by_class().values() for p in paths}
         self.items = {k: v for k, v in self.items.items() if k in existing}
 
     def save(self):
@@ -78,8 +82,18 @@ class ClassifyReviewStore:
         return self.lay.classify_images()
 
     def rejected_by_class(self) -> dict[str, list[Path]]:
+        return self._staged_by_class(REJECTED_DIR)
+
+    def deleted_by_class(self) -> dict[str, list[Path]]:
+        """Crops marked 'delete' that are still on disk (waiting for purge_deleted)."""
+        return self._staged_by_class(DELETED_DIR)
+
+    def deleted_count(self) -> int:
+        return sum(len(v) for v in self.deleted_by_class().values())
+
+    def _staged_by_class(self, folder: str) -> dict[str, list[Path]]:
         out: dict[str, list[Path]] = {}
-        base = self.root / REJECTED_DIR
+        base = self.root / folder
         if base.is_dir():
             for cls_dir in sorted(base.iterdir()):
                 if cls_dir.is_dir():
@@ -108,7 +122,7 @@ class ClassifyReviewStore:
             per[name] = {"total": len(paths), "reviewed": done, "pending": len(paths) - done}
         total = sum(v["total"] for v in per.values())
         reviewed = sum(v["reviewed"] for v in per.values())
-        counts = {OK: 0, RELABEL: 0, REJECT: 0}
+        counts = {OK: 0, RELABEL: 0, REJECT: 0, DELETE: 0}
         for v in self.items.values():
             if v.get("status") in counts:
                 counts[v["status"]] += 1
@@ -120,6 +134,7 @@ class ClassifyReviewStore:
             "ok": counts[OK],
             "relabeled": counts[RELABEL],
             "rejected": rejected,
+            "deleted": self.deleted_count(),   # marked for deletion, not purged yet
             "per_class": per,
         }
 
@@ -142,7 +157,7 @@ class ClassifyReviewStore:
     def apply(self, decisions: list[tuple]) -> list[Path]:
         """
         Apply one batch and remember it for undo. Each decision is
-            (path, "ok") | (path, "relabel", new_class) | (path, "reject")
+            (path, "ok") | (path, "relabel", new_class) | (path, "reject") | (path, "delete")
         Returns the new location of every crop, in the same order.
         """
         records: list[dict] = []
@@ -165,6 +180,9 @@ class ClassifyReviewStore:
             elif kind == REJECT:
                 dst = self._move(path, self.root / REJECTED_DIR / cls)
                 status, now_cls = REJECT, cls
+            elif kind == DELETE:
+                dst = self._move(path, self.root / DELETED_DIR / cls)
+                status, now_cls = DELETE, cls
             else:
                 status, now_cls = OK, cls
             records.append({"name": path.name, "src": str(path), "dst": str(dst), "prev": prev})
@@ -202,6 +220,23 @@ class ClassifyReviewStore:
         self.items = {}
         self._undo = []
         self.save()
+
+    def purge_deleted(self) -> int:
+        """Permanently remove every crop marked 'delete'. Cannot be undone. Returns how many files went."""
+        base = self.root / DELETED_DIR
+        n = self.deleted_count()
+        if base.exists():
+            shutil.rmtree(base, ignore_errors=True)
+        prefix = str(base)
+        kept: list[list[dict]] = []
+        for batch in self._undo:                 # undo can no longer bring these files back
+            batch = [r for r in batch if not str(r["dst"]).startswith(prefix)]
+            if batch:
+                kept.append(batch)
+        self._undo = kept
+        self._prune()
+        self.save()
+        return n
 
     def restore_rejected(self) -> int:
         """Put every rejected crop back into its original class folder (split 'all')."""
