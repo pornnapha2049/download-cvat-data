@@ -52,6 +52,7 @@ from ui.svg_icons import get_svg_icon, get_svg_pixmap, icon_name_for, STEP_ICONS
 from ui.report_dialog import ReportDialog, StatCard, pct, fmt_secs
 from ui.notifications import NotificationCenter
 from ui.fullscreen_preview import TestFullscreenDialog
+from ui.classify_review_dialog import ClassifyReviewDialog
 
 from ui import secure_store   # keyring, or Windows DPAPI when keyring is not installed
 
@@ -1625,6 +1626,18 @@ class MainWindow(QMainWindow):
         self.btn_run_convert.setIconSize(QSize(18, 18))
         self.btn_run_convert.clicked.connect(self._on_run_convert)
         cp_layout.addWidget(self.btn_run_convert)
+
+        # Classification only: check / fix the crops by hand before splitting (captcha style)
+        self.btn_review_crops = QPushButton("Review crops by hand  (captcha mode)")
+        self.btn_review_crops.setProperty("class", "PrimaryButton")
+        self.btn_review_crops.setCursor(Qt.PointingHandCursor)
+        self.btn_review_crops.setToolTip(
+            "Click the crops that sit in the wrong class and press the right class number. "
+            "Needs the crops made by 'Crop & Export Classification Dataset'."
+        )
+        self.btn_review_crops.clicked.connect(self._on_review_crops)
+        cp_layout.addWidget(self.btn_review_crops)
+        self.btn_review_crops.setVisible(self._current_convert_mode() == "classify")
 
         self.prog_convert = QProgressBar()
         self.prog_convert.setValue(0)
@@ -3219,6 +3232,19 @@ class MainWindow(QMainWindow):
     def _is_split_classify_mode(self) -> bool:
         return hasattr(self, "cmb_split_mode") and self.cmb_split_mode.currentData() == "classify"
 
+    def _on_review_crops(self):
+        """Open the captcha-style review of the cropped classification images."""
+        lay = self._ds()
+        if not lay.classify_images():
+            QMessageBox.information(
+                self, "Nothing to review",
+                f"No cropped images found in:\n{lay.classify_dir}\n\n"
+                "Run 'Crop & Export Classification Dataset' first."
+            )
+            return
+        ClassifyReviewDialog(lay, self).exec_()
+        self._refresh_data_info()
+
     def _on_task_mode_changed(self):
         """Selected card = navy with a 'SELECTED' badge; the other cards are light. Keeps Split & Train in sync."""
         mode = self._current_convert_mode()
@@ -3241,6 +3267,8 @@ class MainWindow(QMainWindow):
             self.btn_run_convert.setText(
                 "Crop & Export Classification Dataset" if mode == "classify" else "Convert COCO to YOLO (.txt)"
             )
+        if hasattr(self, "btn_review_crops"):
+            self.btn_review_crops.setVisible(mode == "classify")
         if hasattr(self, "cmb_split_mode"):
             target_data = "classify" if mode == "classify" else "yolo"
             if self.cmb_split_mode.currentData() != target_data:
