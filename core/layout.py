@@ -158,3 +158,90 @@ class DatasetLayout:
         ]
         self.data_yaml.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return self.data_yaml
+
+    # ---- classification layout (classify/{all,train,val,test}/<class>/<crop>.jpg) ----------
+    @property
+    def classify_dir(self) -> Path:
+        return self.root / "classify"
+
+    @property
+    def classify_all(self) -> Path:
+        return self.classify_dir / "all"
+
+    def classify_images(self) -> dict[str, list[Path]]:
+        """All cropped classification images grouped by class name across all/ and {train,val,test}/."""
+        by_class: dict[str, list[Path]] = {}
+        for sub in ("all",) + SPLITS:
+            base = self.classify_dir / sub
+            if not base.is_dir():
+                continue
+            for cls_dir in sorted(base.iterdir()):
+                if not cls_dir.is_dir():
+                    continue
+                imgs = [p for p in cls_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+                if imgs:
+                    by_class.setdefault(cls_dir.name, []).extend(sorted(imgs))
+        return by_class
+
+    def is_classify_split(self) -> bool:
+        return any(
+            (self.classify_dir / s).is_dir()
+            and any(
+                c.is_dir() and any(p.is_file() and p.suffix.lower() in IMAGE_EXTS for p in c.iterdir())
+                for c in (self.classify_dir / s).iterdir()
+            )
+            for s in SPLITS
+        )
+
+    def classify_counts(self) -> dict:
+        """Counts of cropped classification images: total, flat ('all'), per split, and per class."""
+        per = {s: 0 for s in SPLITS}
+        flat = 0
+        per_class: dict[str, dict[str, int]] = {}
+        for sub in ("all",) + SPLITS:
+            base = self.classify_dir / sub
+            if not base.is_dir():
+                continue
+            for cls_dir in sorted(base.iterdir()):
+                if not cls_dir.is_dir():
+                    continue
+                n = sum(1 for p in cls_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
+                if not n:
+                    continue
+                per_class.setdefault(cls_dir.name, {})[sub] = n
+                if sub == "all":
+                    flat += n
+                else:
+                    per[sub] += n
+        total = flat + sum(per.values())
+        return {
+            "images": total,
+            "flat": flat,
+            "classes": sorted(per_class.keys()),
+            "per_class": per_class,
+            **per,
+        }
+
+    def clear_classify(self) -> int:
+        """Remove all cropped classification images so a fresh crop conversion starts clean."""
+        n = sum(len(v) for v in self.classify_images().values())
+        if self.classify_dir.exists():
+            shutil.rmtree(self.classify_dir, ignore_errors=True)
+        return n
+
+    def classify_summary_text(self) -> str:
+        """Human-readable summary of the classification folder for the Train page preview."""
+        c = self.classify_counts()
+        lines = [
+            f"path: '{self.classify_dir.resolve().as_posix()}'",
+            f"task: classify",
+            f"nc: {len(c['classes'])}",
+            f"names: {c['classes']}",
+            f"splits: train={c['train']}, val={c['val']}, test={c['test']}, unsplit(all)={c['flat']}",
+        ]
+        if c["per_class"]:
+            lines.append("\nper_class:")
+            for cname, sp in c["per_class"].items():
+                parts = ", ".join(f"{k}={sp[k]}" for k in ("train", "val", "test", "all") if sp.get(k))
+                lines.append(f"  {cname}: {parts}")
+        return "\n".join(lines) + "\n"

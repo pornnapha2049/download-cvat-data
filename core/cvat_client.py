@@ -378,11 +378,18 @@ class CvatClientWrapper:
 
         if project_id:
             spec = models.TaskWriteRequest(name=name, project_id=project_id)
+            proj = self.client.projects.retrieve(project_id)
+            org_id = getattr(proj, "organization_id", None) or getattr(proj, "organization", None)
+            org_slug = ""
+            if org_id is not None:
+                org = self.client.organizations.retrieve(org_id)
+                org_slug = getattr(org, "slug", "") or ""
+            with self.client.organization_context(org_slug):
+                task = self.client.tasks.create(spec=spec)
         else:
             label_specs = [models.PatchedLabelRequest(name=str(lbl)) for lbl in (labels or [])]
             spec = models.TaskWriteRequest(name=name, labels=label_specs)
-
-        task = self.client.tasks.create(spec=spec)
+            task = self.client.tasks.create(spec=spec)
         t_id = getattr(task, "id", None)
         t_name = getattr(task, "name", name)
         return {"id": t_id, "name": t_name, "project_id": project_id, "task_obj": task}

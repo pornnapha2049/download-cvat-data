@@ -277,3 +277,96 @@ class DatasetSplitter:
             "data_yaml_path": yaml_path,
             "dataset_dir": Path(dataset_dir),
         }
+
+    # ------------------------------------------------------------------------------------------
+    def split_classification_in_place(
+        self,
+        dataset_dir: Path,
+        train_ratio: float = 0.70,
+        val_ratio: float = 0.20,
+        test_ratio: float = 0.10,
+        seed: int = 42,
+        progress_callback: typing.Optional[typing.Callable[[int, int, str], None]] = None,
+    ) -> dict:
+        """
+        Stratified per-class split of cropped classification images in place:
+            classify/all/<class>/*.jpg or classify/<old split>/<class>/*.jpg
+              -> classify/{train,val,test}/<class>/*.jpg
+        Re-running re-shuffles every class with the new ratios.
+        """
+        from .layout import DatasetLayout, SPLITS
+
+        lay = DatasetLayout(dataset_dir)
+        by_class = lay.classify_images()
+        total_images = sum(len(v) for v in by_class.values())
+        if not total_images:
+            raise FileNotFoundError(
+                f"No cropped classification images found in {lay.classify_dir}\n"
+                "Run 'COCO to YOLO' in Classification mode before splitting."
+            )
+
+        total = train_ratio + val_ratio + test_ratio
+        if total <= 0:
+            train_ratio, val_ratio, test_ratio, total = 0.70, 0.20, 0.10, 1.0
+        r_train, r_val = train_ratio / total, val_ratio / total
+
+        rnd = random.Random(seed)
+        counts = {"train": 0, "val": 0, "test": 0}
+        per_class: dict[str, dict[str, int]] = {}
+        processed = 0
+
+        # Ensure destination split root dirs exist for train/val (and test if needed)
+        for cls_name in sorted(by_class):
+            imgs = sorted(by_class[cls_name], key=lambda p: p.name)
+            rnd.shuffle(imgs)
+            n = len(imgs)
+            n_train = int(n * r_train)
+            n_val = int(n * r_val)
+            if r_val > 0 and n_val == 0 and n >= 2:
+                n_val = 1
+                if n_train > 1:
+                    n_train -= 1
+            if n_train == 0 and n >= 1:
+                n_train = 1
+                if n_val > 1:
+                    n_val -= 1
+            n_test = max(0, n - n_train - n_val)
+
+            per_class[cls_name] = {"train": n_train, "val": n_val, "test": n_test}
+            for i, src_img in enumerate(imgs):
+                s = "train" if i < n_train else ("val" if i < n_train + n_val else "test")
+                counts[s] += 1
+                processed += 1
+                if progress_callback and (processed % 25 == 0 or processed == total_images):
+                    progress_callback(processed, total_images, f"Splitting {cls_name} into {s} ({processed}/{total_images})...")
+                dst_dir = lay.classify_dir / s / cls_name
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                dst_img = dst_dir / src_img.name
+                if src_img != dst_img:
+                    if dst_img.exists():
+                        dst_img.unlink()
+                    shutil.move(str(src_img), str(dst_img))
+
+        # Remove empty directories left behind (e.g. classify/all or empty test/ folders)
+        for sub in ("all",) + SPLITS:
+            base = lay.classify_dir / sub
+            if not base.is_dir():
+                continue
+            for d in list(base.iterdir()):
+                if d.is_dir() and not any(d.iterdir()):
+                    d.rmdir()
+            if not any(base.iterdir()):
+                base.rmdir()
+
+        return {
+            "mode": "classify",
+            "total_images": total_images,
+            "train_count": counts["train"],
+            "val_count": counts["val"],
+            "test_count": counts["test"],
+            "classes": sorted(by_class.keys()),
+            "num_classes": len(by_class),
+            "per_class": per_class,
+            "classify_dir": lay.classify_dir,
+            "dataset_dir": Path(dataset_dir),
+        }

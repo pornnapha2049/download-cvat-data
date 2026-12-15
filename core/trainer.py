@@ -66,13 +66,14 @@ def auto_tune_hyperparameters(
     num_annotations: int,
     num_classes: int,
     is_gpu: bool = False,
+    task: str = "detect",
 ) -> dict:
     """
     Intelligently recommends training hyperparameters tailored to dataset size and hardware.
     User can freely modify all returned parameters in the GUI.
     """
     params = {
-        "imgsz": 640,
+        "imgsz": 224 if task == "classify" else 640,
         "workers": safe_workers(),
         "device": "0" if is_gpu else "cpu",
         "save": True,
@@ -211,7 +212,7 @@ class YoloTrainerEngine:
         self.is_training = True
         self.stop_requested = False
 
-        task_subfolder = "segment" if task == "segment" else "detect"
+        task_subfolder = task if task in ("detect", "segment", "classify") else "detect"
         project_dir = base_runs_dir / task_subfolder
 
         versioned_run_name, target_run_dir = get_next_run_version(project_dir, custom_run_name)

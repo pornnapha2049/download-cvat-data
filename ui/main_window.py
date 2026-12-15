@@ -41,7 +41,7 @@ from core.splitter import DatasetSplitter
 from core.layout import DatasetLayout
 from core.trainer import YoloTrainerEngine, auto_tune_hyperparameters, get_next_run_version, resolve_model_path
 from core.tester import YoloTestEngine, IMAGE_EXTS, VIDEO_EXTS
-from core.auto_labeler import AutoLabelEngine, scan_local_models, inspect_model_metadata
+from core.auto_labeler import AutoLabelEngine, SAM_MODELS, scan_local_models, inspect_model_metadata
 from core.evaluator import (
     dataset_stats, read_training_results, validate_on_split, evaluate_external,
     has_separate_test_split, resolve_split_images, write_report_files,
@@ -196,8 +196,7 @@ class CvatDownloadWorker(QThread):
 
 
 class ConvertWorker(QThread):
-    """COCO -> YOLO into <data>/labels/. Old labels are removed first; if the images were
-    already split, each label is moved to labels/<split>/ next to its image."""
+    """COCO -> YOLO into <data>/labels/ (or cropped class folders into <data>/classify/all/)."""
     progress_signal = pyqtSignal(int, int, str)
     finished_signal = pyqtSignal(dict)
     error_signal = pyqtSignal(str)
@@ -213,33 +212,46 @@ class ConvertWorker(QThread):
             lay = self.layout
             if not lay.coco_json.exists():
                 raise FileNotFoundError(f"COCO annotations not found:\n{lay.coco_json}\nDownload data first (Step 1).")
-            removed = lay.clear_labels()
 
             def cb(cur, tot, desc):
                 self.progress_signal.emit(cur, tot, desc)
 
-            stats = self.converter.convert(lay.coco_json, lay.labels, mode=self.mode, progress_callback=cb)
-            stats["old_labels_removed"] = removed
-            stats["moved_into_splits"] = lay.place_labels_next_to_images()
-            stats["already_split"] = lay.is_split()
+            if self.mode == "classify":
+                locs = lay.image_locations()
+                if not locs:
+                    raise FileNotFoundError(f"No images found in:\n{lay.images}\nDownload data first (Step 1).")
+                removed = lay.clear_classify()
+                stats = self.converter.convert_classification(
+                    lay.coco_json, locs, lay.classify_all, progress_callback=cb
+                )
+                stats["old_labels_removed"] = removed
+                stats["moved_into_splits"] = 0
+                stats["already_split"] = False
+            else:
+                removed = lay.clear_labels()
+                stats = self.converter.convert(lay.coco_json, lay.labels, mode=self.mode, progress_callback=cb)
+                stats["old_labels_removed"] = removed
+                stats["moved_into_splits"] = lay.place_labels_next_to_images()
+                stats["already_split"] = lay.is_split()
             self.finished_signal.emit(stats)
         except Exception as e:
             self.error_signal.emit(str(e))
 
 
 class SplitWorker(QThread):
-    """Moves images/labels inside <data> into images|labels/{train,val,test} and writes data.yaml."""
+    """Moves images/labels into images|labels/{train,val,test} or classify/{train,val,test}/<class>."""
     progress_signal = pyqtSignal(int, int, str)
     finished_signal = pyqtSignal(dict)
     error_signal = pyqtSignal(str)
 
     def __init__(self, splitter: DatasetSplitter, dataset_dir: Path, ratios: tuple[float, float, float],
-                 class_names: list[str] | None = None):
+                 class_names: list[str] | None = None, mode: str = "detect"):
         super().__init__()
         self.splitter = splitter
         self.dataset_dir = Path(dataset_dir)
         self.ratios = ratios
         self.class_names = class_names
+        self.mode = mode
 
     def run(self):
         try:
@@ -247,9 +259,14 @@ class SplitWorker(QThread):
                 self.progress_signal.emit(cur, tot, desc)
 
             r_train, r_val, r_test = self.ratios
-            stats = self.splitter.split_in_place(
-                self.dataset_dir, train_ratio=r_train, val_ratio=r_val, test_ratio=r_test,
-                class_names=self.class_names, progress_callback=cb)
+            if self.mode == "classify":
+                stats = self.splitter.split_classification_in_place(
+                    self.dataset_dir, train_ratio=r_train, val_ratio=r_val, test_ratio=r_test,
+                    progress_callback=cb)
+            else:
+                stats = self.splitter.split_in_place(
+                    self.dataset_dir, train_ratio=r_train, val_ratio=r_val, test_ratio=r_test,
+                    class_names=self.class_names, progress_callback=cb)
             self.finished_signal.emit(stats)
         except Exception as e:
             self.error_signal.emit(str(e))
@@ -509,9 +526,17 @@ class AutoLabelWorker(QThread):
             if self.stop_requested:
                 raise InterruptedError("Cancelled by user.")
 
-            # 2. Local Model Inference
+            # 2. Local Model Inference (+ optional SAM refinement)
             model_path = Path(self.cfg["model_path"])
+            use_sam = bool(self.cfg.get("use_sam", False))
+            sam_model_path = self.cfg.get("sam_model_path", "sam2.1_l.pt")
+            sam_models_dir = self.cfg.get("sam_models_dir")
+
             self.log_signal.emit(f"Loading local model: {model_path.name}...")
+            if use_sam:
+                self.log_signal.emit(
+                    f"SAM Mask Refinement enabled: {Path(str(sam_model_path)).name} (imgsz=1024)"
+                )
             self.progress_signal.emit(30, 100, f"Running inference with {model_path.name}...")
 
             coco_json_path = work_dir / "annotations" / "instances_default.json"
@@ -534,10 +559,18 @@ class AutoLabelWorker(QThread):
                 device=self.cfg.get("device", "auto"),
                 progress_callback=inf_progress,
                 preview_callback=inf_preview,
+                use_sam=use_sam,
+                sam_model_path=sam_model_path,
+                sam_models_dir=Path(sam_models_dir) if sam_models_dir else None,
+                sam_imgsz=1024,
             )
 
             total_ann = res["total_annotations"]
-            self.log_signal.emit(f"Generated {total_ann} COCO annotations across {res['total_images']} images in {res['elapsed_seconds']}s.")
+            sam_cnt = res.get("sam_refined_count", 0)
+            sam_summary = f" ({sam_cnt} refined by {res.get('sam_model')})" if use_sam else ""
+            self.log_signal.emit(
+                f"Generated {total_ann} COCO annotations{sam_summary} across {res['total_images']} images in {res['elapsed_seconds']}s."
+            )
             for cname, count in res.get("class_counts", {}).items():
                 self.log_signal.emit(f"   {cname}: {count}")
 
@@ -752,8 +785,8 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(980, 640)
         self._fit_to_screen()
 
-        # Single Unified Data Folder Architecture
-        self.app_dir = Path("C:/Articulus/cvat").resolve()
+        # Single Unified Data Folder Architecture (inside project root)
+        self.app_dir = Path(__file__).resolve().parent.parent
         self.data_dir = self.app_dir / "data"
         self.models_dir = self.app_dir / "models"   # base weights (yolo11n.pt, yolo26x.pt …) are kept here
 
@@ -1419,7 +1452,7 @@ class MainWindow(QMainWindow):
         btn_browse_dl = QPushButton("Browse...")
         btn_browse_dl.setIcon(get_svg_icon("folder", 16))
         btn_browse_dl.setIconSize(QSize(16, 16))
-        btn_browse_dl.clicked.connect(lambda: (self._browse_folder(self.txt_dl_folder), self._on_dataset_folder_edited()))
+        btn_browse_dl.clicked.connect(self._browse_dl_folder)
         dl_layout.addWidget(btn_browse_dl)
 
         self.btn_download_tasks = QPushButton("Download && Merge Selected (COCO 1.0)")
@@ -1532,17 +1565,47 @@ class MainWindow(QMainWindow):
         card_seg_layout.addWidget(self.rb_mode_seg)
 
         choice_row.addWidget(self.card_seg, stretch=1)
+
+        # Classification Card
+        self.card_cls = QFrame()
+        self.card_cls.setProperty("class", "ChoiceCardPink")
+        card_cls_layout = QVBoxLayout(self.card_cls)
+        card_cls_layout.setContentsMargins(18, 16, 18, 16)
+
+        c_cls_top = QHBoxLayout()
+        icon_cls_lbl = QLabel()
+        icon_cls_lbl.setPixmap(get_svg_pixmap("classify", 28, 28))
+        c_cls_top.addWidget(icon_cls_lbl)
+        c_cls_top.addStretch()
+        self.lbl_cls_badge = QLabel()
+        c_cls_top.addWidget(self.lbl_cls_badge)
+        card_cls_layout.addLayout(c_cls_top)
+
+        lbl_cls_title = QLabel("YOLO Classification")
+        lbl_cls_title.setProperty("class", "ChoiceTitlePink")
+        card_cls_layout.addWidget(lbl_cls_title)
+
+        lbl_cls_sub = QLabel("Crops each annotated object into class folders (classify/all/<class>/).")
+        lbl_cls_sub.setProperty("class", "ChoiceSubPink")
+        lbl_cls_sub.setWordWrap(True)
+        card_cls_layout.addWidget(lbl_cls_sub)
+
+        self.rb_mode_cls = QRadioButton("Classification")
+        card_cls_layout.addWidget(self.rb_mode_cls)
+
+        choice_row.addWidget(self.card_cls, stretch=1)
         layout.addLayout(choice_row)
 
-        # The two radios live in different cards, so Qt does NOT make them exclusive on its own
-        # (that let both be checked and the convert always ran as "detect"). Group them explicitly.
+        # The radios live in different cards, so Qt does NOT make them exclusive on its own
+        # (that let multiple be checked and the convert always ran as "detect"). Group them explicitly.
         self.grp_conv_mode = QButtonGroup(self)
         self.grp_conv_mode.setExclusive(True)
         self.grp_conv_mode.addButton(self.rb_mode_det, 0)
         self.grp_conv_mode.addButton(self.rb_mode_seg, 1)
+        self.grp_conv_mode.addButton(self.rb_mode_cls, 2)
         self.rb_mode_det.setChecked(True)
         self.grp_conv_mode.buttonToggled.connect(lambda *_: self._on_task_mode_changed())
-        for card, rb in ((self.card_det, self.rb_mode_det), (self.card_seg, self.rb_mode_seg)):
+        for card, rb in ((self.card_det, self.rb_mode_det), (self.card_seg, self.rb_mode_seg), (self.card_cls, self.rb_mode_cls)):
             card.setCursor(Qt.PointingHandCursor)
             card.mousePressEvent = lambda e, r=rb: r.setChecked(True)   # click anywhere on the card
         self._on_task_mode_changed()
@@ -1596,38 +1659,45 @@ class MainWindow(QMainWindow):
         box_ratios_layout.setHorizontalSpacing(14)
         box_ratios_layout.setVerticalSpacing(10)
 
-        box_ratios_layout.addWidget(QLabel("Train Ratio:"), 0, 0)
+        box_ratios_layout.addWidget(QLabel("Split Mode:"), 0, 0)
+        self.cmb_split_mode = QComboBox()
+        self.cmb_split_mode.addItem("Detection / Segmentation (images & labels + data.yaml)", "yolo")
+        self.cmb_split_mode.addItem("Classification (cropped class folders: train/val/test/<class>)", "classify")
+        self.cmb_split_mode.currentIndexChanged.connect(lambda *_: self._on_split_mode_changed())
+        box_ratios_layout.addWidget(self.cmb_split_mode, 0, 1, 1, 2)
+
+        box_ratios_layout.addWidget(QLabel("Train Ratio:"), 1, 0)
         self.slider_train = QSlider(Qt.Horizontal)
         self.slider_train.setRange(10, 95)
         self.slider_train.setValue(70)
-        box_ratios_layout.addWidget(self.slider_train, 0, 1)
+        box_ratios_layout.addWidget(self.slider_train, 1, 1)
         self.spin_train = QSpinBox()
         self.spin_train.setRange(10, 95)
         self.spin_train.setValue(70)
         self.spin_train.setSuffix("%")
-        box_ratios_layout.addWidget(self.spin_train, 0, 2)
+        box_ratios_layout.addWidget(self.spin_train, 1, 2)
 
-        box_ratios_layout.addWidget(QLabel("Validation Ratio:"), 1, 0)
+        box_ratios_layout.addWidget(QLabel("Validation Ratio:"), 2, 0)
         self.slider_val = QSlider(Qt.Horizontal)
         self.slider_val.setRange(5, 50)
         self.slider_val.setValue(20)
-        box_ratios_layout.addWidget(self.slider_val, 1, 1)
+        box_ratios_layout.addWidget(self.slider_val, 2, 1)
         self.spin_val = QSpinBox()
         self.spin_val.setRange(5, 50)
         self.spin_val.setValue(20)
         self.spin_val.setSuffix("%")
-        box_ratios_layout.addWidget(self.spin_val, 1, 2)
+        box_ratios_layout.addWidget(self.spin_val, 2, 2)
 
-        box_ratios_layout.addWidget(QLabel("Test Ratio:"), 2, 0)
+        box_ratios_layout.addWidget(QLabel("Test Ratio:"), 3, 0)
         self.slider_test = QSlider(Qt.Horizontal)
         self.slider_test.setRange(0, 40)
         self.slider_test.setValue(10)
-        box_ratios_layout.addWidget(self.slider_test, 2, 1)
+        box_ratios_layout.addWidget(self.slider_test, 3, 1)
         self.spin_test = QSpinBox()
         self.spin_test.setRange(0, 40)
         self.spin_test.setValue(10)
         self.spin_test.setSuffix("%")
-        box_ratios_layout.addWidget(self.spin_test, 2, 2)
+        box_ratios_layout.addWidget(self.spin_test, 3, 2)
 
         # Dragging a slider or typing a number re-balances the other two so the total is always 100%
         self._ratio_widgets = {
@@ -1643,13 +1713,15 @@ class MainWindow(QMainWindow):
 
         self.lbl_ratio_total = QLabel("")
         self.lbl_ratio_total.setProperty("class", "StatText")
-        box_ratios_layout.addWidget(self.lbl_ratio_total, 3, 0, 1, 3)
+        box_ratios_layout.addWidget(self.lbl_ratio_total, 4, 0, 1, 3)
 
-        note = QLabel("All images are used: images without objects get an empty label (background). "
-                      "Files are moved inside the data folder — running Split again re-shuffles with the new ratios.")
-        note.setWordWrap(True)
-        note.setProperty("class", "MutedText")
-        box_ratios_layout.addWidget(note, 4, 0, 1, 3)
+        self.lbl_split_note = QLabel(
+            "All images are used: images without objects get an empty label (background). "
+            "Files are moved inside the data folder — running Split again re-shuffles with the new ratios."
+        )
+        self.lbl_split_note.setWordWrap(True)
+        self.lbl_split_note.setProperty("class", "MutedText")
+        box_ratios_layout.addWidget(self.lbl_split_note, 5, 0, 1, 3)
         self._update_ratio_summary()
 
         self.btn_run_split = QPushButton("Split Dataset && Generate data.yaml")
@@ -1657,15 +1729,15 @@ class MainWindow(QMainWindow):
         self.btn_run_split.setIcon(get_svg_icon("step_split", 18))
         self.btn_run_split.setIconSize(QSize(18, 18))
         self.btn_run_split.clicked.connect(self._on_run_split)
-        box_ratios_layout.addWidget(self.btn_run_split, 5, 0, 1, 3)
+        box_ratios_layout.addWidget(self.btn_run_split, 6, 0, 1, 3)
 
         self.prog_split = QProgressBar()
         self.prog_split.setValue(0)
-        box_ratios_layout.addWidget(self.prog_split, 6, 0, 1, 3)
+        box_ratios_layout.addWidget(self.prog_split, 7, 0, 1, 3)
 
         self.lbl_split_stats = QLabel("No dataset split yet.")
         self.lbl_split_stats.setStyleSheet("color: #10232b; font-weight: 600; min-height: 24px;")
-        box_ratios_layout.addWidget(self.lbl_split_stats, 7, 0, 1, 3)
+        box_ratios_layout.addWidget(self.lbl_split_stats, 8, 0, 1, 3)
 
         layout.addWidget(ratios_card)
 
@@ -1692,7 +1764,7 @@ class MainWindow(QMainWindow):
 
         h_layout.addWidget(QLabel("Task:"), 0, 0)
         self.cmb_train_task = QComboBox()
-        self.cmb_train_task.addItems(["detect", "segment"])
+        self.cmb_train_task.addItems(["detect", "segment", "classify"])
         self.cmb_train_task.currentIndexChanged.connect(self._update_model_presets)
         h_layout.addWidget(self.cmb_train_task, 0, 1)
 
@@ -1725,7 +1797,8 @@ class MainWindow(QMainWindow):
         model_row.addWidget(btn_models_dir)
         h_layout.addLayout(model_row, 7, 0, 1, 7)
 
-        h_layout.addWidget(QLabel("data.yaml Path:"), 1, 0)
+        self.lbl_data_path_title = QLabel("data.yaml Path:")
+        h_layout.addWidget(self.lbl_data_path_title, 1, 0)
         self.txt_data_yaml = QLineEdit(str(self.data_dir / "data.yaml"))
         self.txt_data_yaml.setReadOnly(True)
         self.txt_data_yaml.setToolTip("Fixed: <data folder>/data.yaml (written by Dataset Splitter). Change the data folder in Step 1.")
@@ -1850,13 +1923,13 @@ class MainWindow(QMainWindow):
         split_area.addWidget(log_box)
 
         # data.yaml preview
-        yaml_box = QGroupBox("data.yaml Preview")
-        y_layout = QVBoxLayout(yaml_box)
+        self.yaml_box = QGroupBox("data.yaml Preview")
+        y_layout = QVBoxLayout(self.yaml_box)
         self.txt_yaml_preview = QPlainTextEdit()
         self.txt_yaml_preview.setReadOnly(True)
         self.txt_yaml_preview.setMinimumHeight(180)
         y_layout.addWidget(self.txt_yaml_preview)
-        split_area.addWidget(yaml_box)
+        split_area.addWidget(self.yaml_box)
 
         exec_layout.addWidget(split_area)
         layout.addWidget(exec_card)
@@ -2298,6 +2371,31 @@ class MainWindow(QMainWindow):
         for sz in [640, 320, 960, 1280]:
             self.cmb_auto_imgsz.addItem(f"{sz} x {sz}", sz)
         mc_layout.addWidget(self.cmb_auto_imgsz, 4, 4, 1, 2)
+
+        # Row 5-6: SAM Sharp Segmentation Refinement
+        self.chk_auto_use_sam = QCheckBox(
+            "SAM Refinement (ใช้ SAM ตัดขอบ Polygon คมชัดก่อนส่งเข้า CVAT)"
+        )
+        self.chk_auto_use_sam.setChecked(True)
+        self.chk_auto_use_sam.toggled.connect(self._on_auto_sam_toggled)
+        mc_layout.addWidget(self.chk_auto_use_sam, 5, 0, 1, 3)
+
+        self.cmb_auto_sam_model = QComboBox()
+        for sm in SAM_MODELS:
+            self.cmb_auto_sam_model.addItem(sm["name"], sm["id"])
+        self.cmb_auto_sam_model.addItem("[Browse Custom SAM (.pt/.pth)...]", None)
+        self.cmb_auto_sam_model.currentIndexChanged.connect(self._on_auto_sam_model_changed)
+        mc_layout.addWidget(self.cmb_auto_sam_model, 5, 3, 1, 2)
+
+        self.btn_browse_sam = QPushButton("Browse SAM...")
+        self.btn_browse_sam.setIcon(get_svg_icon("folder", 16))
+        self.btn_browse_sam.setIconSize(QSize(16, 16))
+        self.btn_browse_sam.clicked.connect(self._browse_auto_sam_model_file)
+        mc_layout.addWidget(self.btn_browse_sam, 5, 5)
+
+        self.lbl_auto_sam_info = QLabel(SAM_MODELS[0]["desc"])
+        self.lbl_auto_sam_info.setProperty("class", "MutedText")
+        mc_layout.addWidget(self.lbl_auto_sam_info, 6, 0, 1, 6)
 
         layout.addWidget(model_card)
 
@@ -2949,6 +3047,7 @@ class MainWindow(QMainWindow):
             return
 
         dest_folder = Path(self.txt_dl_folder.text().strip())
+        dest_folder.mkdir(parents=True, exist_ok=True)
         append = False
         existing = dest_folder / "annotations" / "instances_default.json"
         if existing.exists():
@@ -2988,7 +3087,7 @@ class MainWindow(QMainWindow):
     def _sync_dataset_paths(self, ds: Path, save: bool = True):
         """Point Convert / Split / Train at <dataset>/annotations, images, labels and data.yaml."""
         lay = DatasetLayout(ds)
-        self.txt_data_yaml.setText(str(lay.data_yaml))
+        self._update_train_data_path_ui()
         self.txt_runs_base.setText(str(lay.runs))
         self.txt_test_save_dir.setText(str(lay.test_runs))
         if save:
@@ -3110,11 +3209,26 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------
     # STEP 3: Convert Slots
     # -----------------------------------------------------------------
+    def _current_convert_mode(self) -> str:
+        if hasattr(self, "rb_mode_cls") and self.rb_mode_cls.isChecked():
+            return "classify"
+        if hasattr(self, "rb_mode_seg") and self.rb_mode_seg.isChecked():
+            return "segment"
+        return "detect"
+
+    def _is_split_classify_mode(self) -> bool:
+        return hasattr(self, "cmb_split_mode") and self.cmb_split_mode.currentData() == "classify"
+
     def _on_task_mode_changed(self):
-        """Selected card = navy with a 'SELECTED' badge; the other card is light. Keeps Step 4 task in sync."""
-        is_det = self.rb_mode_det.isChecked()
-        for card, badge, selected in ((self.card_det, self.lbl_det_badge, is_det),
-                                      (self.card_seg, self.lbl_seg_badge, not is_det)):
+        """Selected card = navy with a 'SELECTED' badge; the other cards are light. Keeps Split & Train in sync."""
+        mode = self._current_convert_mode()
+        cards = [
+            (self.card_det, self.lbl_det_badge, mode == "detect"),
+            (self.card_seg, self.lbl_seg_badge, mode == "segment"),
+        ]
+        if hasattr(self, "card_cls"):
+            cards.append((self.card_cls, self.lbl_cls_badge, mode == "classify"))
+        for card, badge, selected in cards:
             card.setProperty("class", "ChoiceCardNavy" if selected else "ChoiceCardPink")
             badge.setText("✓  SELECTED" if selected else "Click to select")
             badge.setStyleSheet(
@@ -3122,9 +3236,38 @@ class MainWindow(QMainWindow):
                 % PALETTE["teal"] if selected else
                 f"color: {PALETTE['muted']}; font-size: 11px; background: transparent;")
             self._repolish(card)
-        mode = "detect" if is_det else "segment"
+
+        if hasattr(self, "btn_run_convert"):
+            self.btn_run_convert.setText(
+                "Crop & Export Classification Dataset" if mode == "classify" else "Convert COCO to YOLO (.txt)"
+            )
+        if hasattr(self, "cmb_split_mode"):
+            target_data = "classify" if mode == "classify" else "yolo"
+            if self.cmb_split_mode.currentData() != target_data:
+                idx = self.cmb_split_mode.findData(target_data)
+                if idx >= 0:
+                    self.cmb_split_mode.setCurrentIndex(idx)
         if hasattr(self, "cmb_train_task") and self.cmb_train_task.currentText() != mode:
             self.cmb_train_task.setCurrentText(mode)   # training task must match the label format
+        self._refresh_data_info()
+
+    def _on_split_mode_changed(self):
+        is_cls = self._is_split_classify_mode()
+        if hasattr(self, "btn_run_split"):
+            self.btn_run_split.setText(
+                "Split Classification Dataset (train / val / test)" if is_cls else "Split Dataset && Generate data.yaml"
+            )
+        if hasattr(self, "lbl_split_note"):
+            self.lbl_split_note.setText(
+                "Cropped images in classify/ are split per class into train/val/test/<class>/ folders — "
+                "running Split again re-shuffles with the new ratios."
+                if is_cls else
+                "All images are used: images without objects get an empty label (background). "
+                "Files are moved inside the data folder — running Split again re-shuffles with the new ratios."
+            )
+        self._split_img_count_cache = None
+        self._refresh_data_info()
+        self._update_ratio_summary()
 
     def _ds(self) -> DatasetLayout:
         """The one data folder chosen in Step 1; every step reads/writes inside it."""
@@ -3160,8 +3303,11 @@ class MainWindow(QMainWindow):
         try:
             c = lay.counts()
             n_lbl = len(lay.label_files())
+            cc = lay.classify_counts()
         except OSError:
-            c, n_lbl = {"images": 0, "flat": 0, "labelled": 0, "train": 0, "val": 0, "test": 0}, 0
+            c = {"images": 0, "flat": 0, "labelled": 0, "train": 0, "val": 0, "test": 0}
+            n_lbl = 0
+            cc = {"images": 0, "flat": 0, "classes": [], "train": 0, "val": 0, "test": 0}
         ok, bad = "#2e7d4f", "#b3261e"
 
         def row(name, path, state, good):
@@ -3179,10 +3325,25 @@ class MainWindow(QMainWindow):
                       f"{n_lbl} label files" if n_lbl else "empty — run COCO to YOLO", n_lbl > 0)
         yaml_row = row("data.yaml", f"{root}/data.yaml",
                        "found" if lay.data_yaml.exists() else "not created yet — run Split", lay.data_yaml.exists())
+
+        cls_split_txt = (
+            f"split: train {cc['train']} · val {cc['val']} · test {cc['test']}"
+            if lay.is_classify_split() else f"{cc['flat']} unsplit in all/"
+        )
+        cls_row = row(
+            "classify/", f"{root}/classify",
+            f"{cc['images']} crops ({len(cc['classes'])} classes), {cls_split_txt}"
+            if cc["images"] else "empty — run COCO to YOLO (Classification)",
+            cc["images"] > 0,
+        )
+
+        is_conv_cls = self._current_convert_mode() == "classify"
+        is_split_cls = self._is_split_classify_mode()
+
         head = f"<div style='margin-bottom:4px'>Data folder (chosen in Step 1): <b>{root}</b></div>"
         tables = {
-            "convert": [json_row, img_row, lbl_row],
-            "split": [img_row, lbl_row, yaml_row],
+            "convert": [json_row, img_row, cls_row if is_conv_cls else lbl_row],
+            "split": [cls_row] if is_split_cls else [img_row, lbl_row, yaml_row],
         }
         for step, lbl in labels.items():
             rows = "".join(tables.get(step, []))
@@ -3193,20 +3354,35 @@ class MainWindow(QMainWindow):
 
     def _on_run_convert(self):
         lay = self._ds()
-        mode = "detect" if self.rb_mode_det.isChecked() else "segment"
+        mode = self._current_convert_mode()
         if not lay.coco_json.exists():
             QMessageBox.warning(self, "Annotations Not Found",
                                 f"COCO annotations not found:\n{lay.coco_json}\n\nDownload data in Step 1 first.")
             return
-        n_old = len(lay.label_files())
-        if n_old:
-            ans = QMessageBox.question(
-                self, "Replace Labels",
-                f"labels/ already has {n_old} label files.\nThey will be deleted and created again in "
-                f"[{mode.upper()}] mode.\n\nContinue?",
-                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes)
-            if ans != QMessageBox.Yes:
+        if mode == "classify":
+            if not lay.image_locations():
+                QMessageBox.warning(self, "Images Not Found",
+                                    f"No images found in:\n{lay.images}\n\nDownload data in Step 1 first.")
                 return
+            n_old = lay.classify_counts()["images"]
+            if n_old:
+                ans = QMessageBox.question(
+                    self, "Replace Classification Crops",
+                    f"classify/ already has {n_old} cropped images.\nThey will be deleted and re-cropped in "
+                    "[CLASSIFY] mode.\n\nContinue?",
+                    QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes)
+                if ans != QMessageBox.Yes:
+                    return
+        else:
+            n_old = len(lay.label_files())
+            if n_old:
+                ans = QMessageBox.question(
+                    self, "Replace Labels",
+                    f"labels/ already has {n_old} label files.\nThey will be deleted and created again in "
+                    f"[{mode.upper()}] mode.\n\nContinue?",
+                    QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes)
+                if ans != QMessageBox.Yes:
+                    return
 
         self.btn_run_convert.setEnabled(False)
         self.prog_convert.setMaximum(100)
@@ -3227,17 +3403,27 @@ class MainWindow(QMainWindow):
         self.prog_convert.setValue(100)
 
         self.last_class_names = list(stats.get("classes") or []) or None
-        summary = (
-            f"Images: {stats.get('total_images', 0)} | "
-            f"With labels: {stats.get('images_with_labels', 0)} | "
-            f"Annotations: {stats.get('total_annotations_written', 0)} | "
-            f"Classes ({stats.get('num_classes', 0)}): {', '.join(stats.get('classes', []))} | "
-            f"Mode: {stats.get('mode', 'unknown')}"
-        )
-        if stats.get("already_split"):
-            summary += f" | Labels placed in labels/train|val|test ({stats.get('moved_into_splits', 0)})"
+        mode = stats.get("mode", "unknown")
+        if mode == "classify":
+            summary = (
+                f"Source images: {stats.get('total_images', 0)} | "
+                f"Cropped images: {stats.get('total_annotations_written', 0)} | "
+                f"Classes ({stats.get('num_classes', 0)}): {', '.join(stats.get('classes', []))} | "
+                f"Mode: classify"
+            )
+            out = self._ds().classify_all
+        else:
+            summary = (
+                f"Images: {stats.get('total_images', 0)} | "
+                f"With labels: {stats.get('images_with_labels', 0)} | "
+                f"Annotations: {stats.get('total_annotations_written', 0)} | "
+                f"Classes ({stats.get('num_classes', 0)}): {', '.join(stats.get('classes', []))} | "
+                f"Mode: {mode}"
+            )
+            if stats.get("already_split"):
+                summary += f" | Labels placed in labels/train|val|test ({stats.get('moved_into_splits', 0)})"
+            out = self._ds().labels
         self.lbl_conv_stats.setText(summary)
-        out = self._ds().labels
         self.notify.add("success", "COCO → YOLO finished", summary, {"type": "folder", "path": str(out)})
         self._refresh_data_info()
         QMessageBox.information(self, "Conversion Complete", f"COCO to YOLO Conversion Completed!\n\n{summary}\nOutput: {out}")
@@ -3309,10 +3495,14 @@ class MainWindow(QMainWindow):
         """Shows the total and how many images each split will get (same rounding as the splitter)."""
         t, v, te = self.spin_train.value(), self.spin_val.value(), self.spin_test.value()
         total = t + v + te
-        src = str(self._ds().root) if hasattr(self, "txt_dl_folder") else ""
+        is_cls = self._is_split_classify_mode()
+        src = f"{self._ds().root}|{'cls' if is_cls else 'yolo'}" if hasattr(self, "txt_dl_folder") else ""
         if not self._split_img_count_cache or self._split_img_count_cache[0] != src:
             try:
-                n_imgs = len(self._ds().image_locations()) if src else 0
+                if src:
+                    n_imgs = self._ds().classify_counts()["images"] if is_cls else len(self._ds().image_locations())
+                else:
+                    n_imgs = 0
             except Exception:
                 n_imgs = 0
             self._split_img_count_cache = (src, n_imgs)
@@ -3324,17 +3514,28 @@ class MainWindow(QMainWindow):
                 n_val = 1
                 n_train = max(0, n_train - 1)
             n_test = n - n_train - n_val
-            text += f"   →   Train {n_train} · Val {n_val} · Test {n_test}   (of {n} images)"
+            unit = "crops" if is_cls else "images"
+            text += f"   →   Train ~{n_train} · Val ~{n_val} · Test ~{n_test}   (of {n} {unit})"
         self.lbl_ratio_total.setText(text)
 
     def _on_run_split(self):
         lay = self._ds()
-        if not lay.image_locations():
-            QMessageBox.warning(self, "Images Not Found", f"No images in:\n{lay.images}\n\nDownload data in Step 1 first.")
-            return
-        if not lay.label_files():
-            QMessageBox.warning(self, "Labels Not Found", f"No YOLO labels in:\n{lay.labels}\n\nRun COCO to YOLO first.")
-            return
+        is_cls = self._is_split_classify_mode()
+        if is_cls:
+            if not lay.classify_images():
+                QMessageBox.warning(
+                    self, "Cropped Images Not Found",
+                    f"No cropped classification images in:\n{lay.classify_dir}\n\n"
+                    "Run 'COCO to YOLO' in Classification mode first.",
+                )
+                return
+        else:
+            if not lay.image_locations():
+                QMessageBox.warning(self, "Images Not Found", f"No images in:\n{lay.images}\n\nDownload data in Step 1 first.")
+                return
+            if not lay.label_files():
+                QMessageBox.warning(self, "Labels Not Found", f"No YOLO labels in:\n{lay.labels}\n\nRun COCO to YOLO first.")
+                return
 
         r_train = self.spin_train.value() / 100.0
         r_val = self.spin_val.value() / 100.0
@@ -3343,10 +3544,12 @@ class MainWindow(QMainWindow):
         if abs(total_r - 1.0) > 0.01:
             QMessageBox.warning(self, "Invalid Ratios", f"Train + Val + Test ratios must sum to 100% (currently {int(total_r*100)}%).")
             return
-        if lay.is_split():
+        already_split = lay.is_classify_split() if is_cls else lay.is_split()
+        if already_split:
             ans = QMessageBox.question(
                 self, "Split Again",
-                "This data folder is already split.\nAll images will be re-shuffled into train/val/test with the "
+                f"This {'classification' if is_cls else 'data'} folder is already split.\n"
+                f"All {'cropped ' if is_cls else ''}images will be re-shuffled into train/val/test with the "
                 f"new ratios ({self.spin_train.value()}/{self.spin_val.value()}/{self.spin_test.value()}).\n\nContinue?",
                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes)
             if ans != QMessageBox.Yes:
@@ -3355,11 +3558,15 @@ class MainWindow(QMainWindow):
         self.btn_run_split.setEnabled(False)
         self.prog_split.setMaximum(100)
         self.prog_split.setValue(0)
-        self.lbl_split_stats.setText("Splitting dataset in place (all images included)...")
+        self.lbl_split_stats.setText(
+            "Splitting classification crops per class..." if is_cls
+            else "Splitting dataset in place (all images included)..."
+        )
         self.studio_mascot.set_state(DancingSvgMascot.STATE_DOWNLOADING)
 
         # class names always come from the COCO file -> same ids the converter wrote
-        self.active_worker = SplitWorker(self.splitter_engine, lay.root, (r_train, r_val, r_test))
+        mode = "classify" if is_cls else "detect"
+        self.active_worker = SplitWorker(self.splitter_engine, lay.root, (r_train, r_val, r_test), mode=mode)
         self.active_worker.progress_signal.connect(lambda c, t, d: (self.prog_split.setMaximum(max(t, 1)), self.prog_split.setValue(c), self.lbl_split_stats.setText(d)))
         self.active_worker.finished_signal.connect(self._on_split_finished)
         self.active_worker.error_signal.connect(self._on_split_error)
@@ -3371,21 +3578,33 @@ class MainWindow(QMainWindow):
         self.prog_split.setMaximum(100)
         self.prog_split.setValue(100)
 
-        summary = (
-            f"Train: {stats.get('train_count', 0)} | "
-            f"Val: {stats.get('val_count', 0)} | "
-            f"Test: {stats.get('test_count', 0)} | "
-            f"Total: {stats.get('total_images', 0)} images | "
-            f"data.yaml generated!"
-        )
+        is_cls = stats.get("mode") == "classify"
+        if is_cls:
+            summary = (
+                f"Train: {stats.get('train_count', 0)} | "
+                f"Val: {stats.get('val_count', 0)} | "
+                f"Test: {stats.get('test_count', 0)} | "
+                f"Total: {stats.get('total_images', 0)} crops ({stats.get('num_classes', 0)} classes)"
+            )
+            out_path = str(stats.get("classify_dir", self._ds().classify_dir))
+            notif_target = {"type": "folder", "path": out_path}
+        else:
+            summary = (
+                f"Train: {stats.get('train_count', 0)} | "
+                f"Val: {stats.get('val_count', 0)} | "
+                f"Test: {stats.get('test_count', 0)} | "
+                f"Total: {stats.get('total_images', 0)} images | "
+                f"data.yaml generated!"
+            )
+            out_path = str(self._ds().root)
+            notif_target = {"type": "file", "path": str(stats.get("data_yaml_path", "")), "fallback": out_path}
+
         self.lbl_split_stats.setText(summary)
-        self.notify.add("success", "Dataset split finished", summary,
-                        {"type": "file", "path": str(stats.get("data_yaml_path", "")),
-                         "fallback": str(self._ds().root)})
-        self.txt_data_yaml.setText(str(self._ds().data_yaml))
+        self.notify.add("success", "Dataset split finished", summary, notif_target)
+        self._update_train_data_path_ui()
         self._refresh_yaml_preview()
         self._refresh_data_info()
-        QMessageBox.information(self, "Split Complete", f"Dataset Partition Completed!\n\n{summary}\nOutput: {self._ds().root}")
+        QMessageBox.information(self, "Split Complete", f"Dataset Partition Completed!\n\n{summary}\nOutput: {out_path}")
 
     def _on_split_error(self, err_msg: str):
         self.notify.add("error", "Split failed", err_msg[:300])
@@ -3397,6 +3616,24 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------
     # STEP 5: YOLO Auto-Trainer Slots
     # -----------------------------------------------------------------
+    def _update_train_data_path_ui(self):
+        if not hasattr(self, "cmb_train_task"):
+            return
+        task = self.cmb_train_task.currentText()
+        lay = self._ds() if hasattr(self, "txt_dl_folder") else DatasetLayout(self.data_dir)
+        is_cls = task == "classify"
+        if hasattr(self, "lbl_data_path_title"):
+            self.lbl_data_path_title.setText("Dataset Folder:" if is_cls else "data.yaml Path:")
+        if hasattr(self, "txt_data_yaml"):
+            self.txt_data_yaml.setText(str(lay.classify_dir if is_cls else lay.data_yaml))
+            self.txt_data_yaml.setToolTip(
+                "Fixed: <data folder>/classify (written by Dataset Splitter in Classification mode)."
+                if is_cls else
+                "Fixed: <data folder>/data.yaml (written by Dataset Splitter). Change the data folder in Step 1."
+            )
+        if hasattr(self, "yaml_box"):
+            self.yaml_box.setTitle("Classification Dataset Preview" if is_cls else "data.yaml Preview")
+
     def _update_model_presets(self):
         task = self.cmb_train_task.currentText()
         self.cmb_model_preset.clear()
@@ -3406,13 +3643,27 @@ class MainWindow(QMainWindow):
                 "yolov8n.pt", "yolov8s.pt", "yolov8m.pt",
                 "yolo26n.pt", "yolo26s.pt", "yolo26m.pt", "yolo26l.pt", "yolo26x.pt"
             ]
-        else:
+        elif task == "segment":
             presets = [
                 "yolo11n-seg.pt", "yolo11s-seg.pt", "yolo11m-seg.pt", "yolo11l-seg.pt",
                 "yolov8n-seg.pt", "yolov8s-seg.pt", "yolov8m-seg.pt",
                 "yolo26n-seg.pt", "yolo26s-seg.pt", "yolo26m-seg.pt", "yolo26l-seg.pt", "yolo26x-seg.pt"
             ]
+        else:
+            presets = [
+                "yolo11n-cls.pt", "yolo11s-cls.pt", "yolo11m-cls.pt", "yolo11l-cls.pt",
+                "yolov8n-cls.pt", "yolov8s-cls.pt", "yolov8m-cls.pt",
+                "yolo26n-cls.pt", "yolo26s-cls.pt", "yolo26m-cls.pt", "yolo26l-cls.pt", "yolo26x-cls.pt"
+            ]
         self.cmb_model_preset.addItems(presets)
+        if hasattr(self, "spin_imgsz"):
+            if task == "classify" and self.spin_imgsz.value() == 640:
+                self.spin_imgsz.setValue(224)
+            elif task != "classify" and self.spin_imgsz.value() == 224:
+                self.spin_imgsz.setValue(640)
+        self._update_train_data_path_ui()
+        if hasattr(self, "txt_yaml_preview"):
+            self._refresh_yaml_preview()
         self._update_run_preview()
         self._update_model_file_label()
 
@@ -3449,15 +3700,24 @@ class MainWindow(QMainWindow):
         )
 
     def _on_auto_tune_clicked(self):
-        yaml_path = self._ds().data_yaml
-        if not yaml_path.exists():
-            QMessageBox.warning(self, "File Not Found", f"data.yaml not found at:\n{yaml_path}")
+        task = self.cmb_train_task.currentText()
+        lay = self._ds()
+        data_path = lay.classify_dir if task == "classify" else lay.data_yaml
+        if task == "classify":
+            if not (data_path / "train").is_dir() or not (data_path / "val").is_dir():
+                QMessageBox.warning(
+                    self, "Classification Dataset Not Ready",
+                    f"train/ and val/ folders not found in:\n{data_path}\n\nRun Dataset Splitter in Classification mode first.",
+                )
+                return
+        elif not data_path.exists():
+            QMessageBox.warning(self, "File Not Found", f"data.yaml not found at:\n{data_path}")
             return
 
         try:
-            st = dataset_stats(yaml_path)
+            st = dataset_stats(data_path)
         except Exception as e:
-            QMessageBox.warning(self, "Auto-Tune", f"Could not read the dataset from:\n{yaml_path}\n\n{e}")
+            QMessageBox.warning(self, "Auto-Tune", f"Could not read the dataset from:\n{data_path}\n\n{e}")
             return
         n_train = (st.get("splits", {}).get("train") or {}).get("images", 0)
         params = auto_tune_hyperparameters(
@@ -3465,6 +3725,7 @@ class MainWindow(QMainWindow):
             num_annotations=st.get("total_instances", 0),
             num_classes=st.get("num_classes", 0),
             is_gpu=torch.cuda.is_available(),
+            task=task,
         )
         if params.get("optimizer") and self.cmb_optimizer.findText(params["optimizer"]) >= 0:
             self.cmb_optimizer.setCurrentText(params["optimizer"])
@@ -3478,7 +3739,8 @@ class MainWindow(QMainWindow):
             self,
             "Auto-Tune Completed",
             f"Recommended Hyperparameters applied based on dataset size "
-            f"({n_train or st.get('total_images', 0)} train images, {st.get('total_instances', 0)} objects, "
+            f"({n_train or st.get('total_images', 0)} train images, {st.get('total_instances', 0)} "
+            f"{'crops' if task == 'classify' else 'objects'}, "
             f"{st.get('num_classes', 0)} classes, {'GPU' if torch.cuda.is_available() else 'CPU'}):\n\n"
             f"• Epochs: {params['epochs']}\n"
             f"• Batch Size: {params['batch']}\n"
@@ -3489,14 +3751,22 @@ class MainWindow(QMainWindow):
         )
 
     def _on_start_training(self):
-        yaml_path = self._ds().data_yaml
-        self.txt_data_yaml.setText(str(yaml_path))
-        if not yaml_path.exists():
+        task = self.cmb_train_task.currentText()
+        lay = self._ds()
+        data_path = lay.classify_dir if task == "classify" else lay.data_yaml
+        self.txt_data_yaml.setText(str(data_path))
+        if task == "classify":
+            if not (data_path / "train").is_dir() or not (data_path / "val").is_dir():
+                QMessageBox.warning(
+                    self, "Missing Classification Splits",
+                    f"Cannot find train/ and val/ folders in:\n{data_path}\n\nRun Dataset Splitter in Classification mode first.",
+                )
+                return
+        elif not data_path.exists():
             QMessageBox.warning(self, "Missing data.yaml",
-                                f"Cannot find dataset configuration at:\n{yaml_path}\n\nRun Dataset Splitter (Step 3) first.")
+                                f"Cannot find dataset configuration at:\n{data_path}\n\nRun Dataset Splitter (Step 3) first.")
             return
 
-        task = self.cmb_train_task.currentText()
         custom_pt = self.txt_custom_model.text().strip()
         if custom_pt and not Path(custom_pt).exists():
             QMessageBox.warning(self, "Custom Model Not Found",
@@ -3526,7 +3796,7 @@ class MainWindow(QMainWindow):
         self.studio_mascot.set_state(DancingSvgMascot.STATE_TRAINING)
 
         self.active_worker = TrainWorker(
-            self.trainer_engine, task, model_name, yaml_path, run_name, base_runs_dir, hyperparams,
+            self.trainer_engine, task, model_name, data_path, run_name, base_runs_dir, hyperparams,
             models_dir=self.models_dir,
         )
         self.active_worker.log_signal.connect(self._append_train_log)
@@ -3581,13 +3851,23 @@ class MainWindow(QMainWindow):
 
         main = report.get("test_metrics") or report.get("val_metrics") or {}
         mbox = main.get("box") or {}
+        mcls = main.get("classify") or {}
         which = "Test" if report.get("test_metrics") else "Val"
         stopped = res.get("stopped_by_user")
+        if res.get("task") == "classify" or (mcls and not mbox):
+            metric_summary = (
+                f"{which} Top-1 {pct(mcls.get('top1'))} · Top-5 {pct(mcls.get('top5'))} · "
+                f"time {fmt_secs(res.get('seconds'))}"
+            )
+        else:
+            metric_summary = (
+                f"{which} mAP50 {pct(mbox.get('map50'))} · Precision {pct(mbox.get('precision'))} · "
+                f"Recall {pct(mbox.get('recall'))} · time {fmt_secs(res.get('seconds'))}"
+            )
         self.notify.add(
             "warning" if stopped else "success",
             f"Training {'stopped' if stopped else 'finished'} — {res.get('run_name', '')}",
-            f"{which} mAP50 {pct(mbox.get('map50'))} · Precision {pct(mbox.get('precision'))} · "
-            f"Recall {pct(mbox.get('recall'))} · time {fmt_secs(res.get('seconds'))}",
+            metric_summary,
             {"type": "report", "path": report.get("report_md"), "fallback": str(run_dir)},
             payload=report,
         )
@@ -3642,8 +3922,13 @@ class MainWindow(QMainWindow):
         ds, tr = rd.get("dataset") or {}, rd.get("training") or {}
         val, test = rd.get("val_metrics"), rd.get("test_metrics")
         hp = res.get("hyperparams") or {}
-        main = test or val or {"box": (tr.get("best") or {}).get("box", {})}
+        is_cls = res.get("task") == "classify"
+        main = test or val or (
+            {"classify": (tr.get("best") or {}).get("classify", {})} if is_cls
+            else {"box": (tr.get("best") or {}).get("box", {})}
+        )
         mbox = main.get("box") or {}
+        mcls = main.get("classify") or {}
         main_name = "Test" if test else "Val"
 
         sp = ds.get("splits", {})
@@ -3659,30 +3944,49 @@ class MainWindow(QMainWindow):
 
         cards = [
             ("Images", str(ds.get("total_images", "-")), split_txt),
-            ("Labels (instances)", str(ds.get("total_instances", "-")),
-             f"{ds.get('total_labelled_images', 0)} labelled images"),
+            ("Crops" if is_cls else "Labels (instances)", str(ds.get("total_instances", "-")),
+             f"{ds.get('total_labelled_images', 0)} {'cropped images' if is_cls else 'labelled images'}"),
             ("Classes", str(len(names)), ", ".join(names)[:70]),
             ("Epochs", f"{done}/{planned}", f"best epoch {tr.get('best_epoch', '-')}{early}"),
             ("Training time", fmt_secs(res.get("seconds")), f"{hp.get('device', '')} · batch {hp.get('batch', '-')} · img {hp.get('imgsz', '-')}"),
-            (f"{main_name} mAP50", pct(mbox.get("map50")), f"mAP50-95 {pct(mbox.get('map50_95'))}", True),
-            (f"{main_name} Precision", pct(mbox.get("precision"))),
-            (f"{main_name} Recall", pct(mbox.get("recall"))),
-            (f"{main_name} F1", pct(mbox.get("f1"))),
-            (f"{main_name} Accuracy*", pct(main.get("accuracy")), "TP / (TP+FP+FN)"),
         ]
+        if is_cls:
+            cards.extend([
+                (f"{main_name} Top-1 Acc", pct(mcls.get("top1")), "Classification top-1", True),
+                (f"{main_name} Top-5 Acc", pct(mcls.get("top5")), "Classification top-5"),
+            ])
+        else:
+            cards.extend([
+                (f"{main_name} mAP50", pct(mbox.get("map50")), f"mAP50-95 {pct(mbox.get('map50_95'))}", True),
+                (f"{main_name} Precision", pct(mbox.get("precision"))),
+                (f"{main_name} Recall", pct(mbox.get("recall"))),
+                (f"{main_name} F1", pct(mbox.get("f1"))),
+                (f"{main_name} Accuracy*", pct(main.get("accuracy")), "TP / (TP+FP+FN)"),
+            ])
 
         acc_rows = [r for r in (self._acc_row("Validation split", val), self._acc_row("Test split", test)) if r]
         if not acc_rows and tr.get("best"):
-            b = tr["best"].get("box", {})
-            acc_rows = [["Validation (results.csv)", "-", "-", pct(b.get("precision")), pct(b.get("recall")),
-                         pct(b.get("f1")), pct(b.get("map50")), pct(b.get("map50_95")), "-"]]
+            if is_cls:
+                bc = tr["best"].get("classify", {})
+                acc_rows = [["Validation (results.csv)", "-", "-", "-", "-", "-", "-", "-", pct(bc.get("top1"))]]
+            else:
+                b = tr["best"].get("box", {})
+                acc_rows = [["Validation (results.csv)", "-", "-", pct(b.get("precision")), pct(b.get("recall")),
+                             pct(b.get("f1")), pct(b.get("map50")), pct(b.get("map50_95")), "-"]]
 
         hist = tr.get("history", {})
-        loss = {k.replace("/", " "): hist[k] for k in ("train/box_loss", "val/box_loss", "train/cls_loss",
-                                                       "val/cls_loss", "train/seg_loss", "val/seg_loss") if k in hist}
-        metr = {lbl: hist[k] for lbl, k in (("Precision", "metrics/precision(B)"), ("Recall", "metrics/recall(B)"),
-                                            ("mAP50", "metrics/mAP50(B)"), ("mAP50-95", "metrics/mAP50-95(B)"),
-                                            ("Mask mAP50", "metrics/mAP50(M)")) if k in hist}
+        loss_keys = ("train/loss", "val/loss") if is_cls else (
+            "train/box_loss", "val/box_loss", "train/cls_loss", "val/cls_loss", "train/seg_loss", "val/seg_loss"
+        )
+        loss = {k.replace("/", " "): hist[k] for k in loss_keys if k in hist}
+        metr_map = (
+            (("Top-1 Acc", "metrics/accuracy_top1"), ("Top-5 Acc", "metrics/accuracy_top5"))
+            if is_cls else
+            (("Precision", "metrics/precision(B)"), ("Recall", "metrics/recall(B)"),
+             ("mAP50", "metrics/mAP50(B)"), ("mAP50-95", "metrics/mAP50-95(B)"),
+             ("Mask mAP50", "metrics/mAP50(M)"))
+        )
+        metr = {lbl: hist[k] for lbl, k in metr_map if k in hist}
         plots = dict(tr.get("plots", {}))
         for src in (val, test):  # evaluation plots (confusion matrix / curves) override training ones
             if src:
@@ -3770,6 +4074,16 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Training Error", f"Training encountered an error:\n{err_msg}")
 
     def _refresh_yaml_preview(self):
+        if hasattr(self, "cmb_train_task") and self.cmb_train_task.currentText() == "classify":
+            lay = self._ds()
+            if lay.classify_dir.is_dir():
+                self.txt_yaml_preview.setPlainText(lay.classify_summary_text())
+            else:
+                self.txt_yaml_preview.setPlainText(
+                    f"Classification dataset folder not found yet:\n{lay.classify_dir}\n\n"
+                    "Run 'COCO to YOLO (Classification)' and 'Split' first."
+                )
+            return
         yaml_path = Path(self.txt_data_yaml.text().strip())
         if yaml_path.exists():
             try:
@@ -4180,6 +4494,19 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------
     # Helper File & Folder Browsers
     # -----------------------------------------------------------------
+    def _browse_dl_folder(self):
+        """Browse for a project/output folder and automatically use/create a `data/` subfolder inside it."""
+        start = self.txt_dl_folder.text().strip() or str(self.data_dir)
+        folder = QFileDialog.getExistingDirectory(self, "Select Output Folder", start)
+        if not folder:
+            return
+        chosen = Path(folder)
+        # Always use `<chosen>/data` unless the user explicitly selected a folder named `data`.
+        target = chosen if chosen.name.lower() == "data" else (chosen / "data")
+        target.mkdir(parents=True, exist_ok=True)
+        self.txt_dl_folder.setText(str(target))
+        self._on_dataset_folder_edited()
+
     def _browse_folder(self, target_line_edit: QLineEdit):
         folder = QFileDialog.getExistingDirectory(self, "Select Directory", target_line_edit.text())
         if folder:
@@ -4281,6 +4608,51 @@ class MainWindow(QMainWindow):
             self.lbl_auto_model_info.setText(f"Task: {task_type} • {num_cls} Classes: {classes_preview}")
         else:
             self.lbl_auto_model_info.setText(f"Model: {p.name} (unable to read classes: {meta.get('error', '')[:80]})")
+
+    def _on_auto_sam_toggled(self, checked: bool):
+        """Enables or disables SAM model selection controls."""
+        self.cmb_auto_sam_model.setEnabled(checked)
+        self.btn_browse_sam.setEnabled(checked)
+        if checked:
+            self._on_auto_sam_model_changed(self.cmb_auto_sam_model.currentIndex())
+        else:
+            self.lbl_auto_sam_info.setText(
+                "SAM disabled — YOLO boxes/masks will be exported directly."
+            )
+
+    def _on_auto_sam_model_changed(self, idx: int):
+        """Updates SAM info badge or opens file browser for custom SAM weights."""
+        sam_id = self.cmb_auto_sam_model.itemData(idx)
+        if sam_id is None:
+            self._browse_auto_sam_model_file()
+            return
+        desc = next((m["desc"] for m in SAM_MODELS if m["id"] == sam_id), None)
+        if desc:
+            self.lbl_auto_sam_info.setText(desc)
+        else:
+            p = Path(str(sam_id))
+            self.lbl_auto_sam_info.setText(f"Custom SAM weights: {p.name}")
+
+    def _browse_auto_sam_model_file(self):
+        """Opens file dialog for custom SAM .pt / .pth weights."""
+        start = str(self.models_dir if self.models_dir.exists() else self.app_dir)
+        f, _ = QFileDialog.getOpenFileName(
+            self, "Select SAM Model (.pt / .pth)", start, "SAM Weights (*.pt *.pth)"
+        )
+        if f:
+            p = Path(f).resolve()
+            found_idx = -1
+            for i in range(self.cmb_auto_sam_model.count()):
+                if self.cmb_auto_sam_model.itemData(i) == str(p):
+                    found_idx = i
+                    break
+            if found_idx == -1:
+                disp = f"{p.name} [Custom]"
+                self.cmb_auto_sam_model.insertItem(0, disp, str(p))
+                found_idx = 0
+            self.cmb_auto_sam_model.setCurrentIndex(found_idx)
+        elif self.cmb_auto_sam_model.currentData() is None:
+            self.cmb_auto_sam_model.setCurrentIndex(0)
 
     def _browse_auto_model_file(self):
         """Opens file dialog for custom YOLO weights."""
@@ -4499,12 +4871,21 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Task Selection Required", "Please select an existing CVAT task.")
                 return
 
+        use_sam = self.chk_auto_use_sam.isChecked()
+        sam_model_path = self.cmb_auto_sam_model.currentData()
+        if use_sam and not sam_model_path:
+            QMessageBox.warning(self, "SAM Model Required", "Please select a valid SAM model or uncheck SAM Refinement.")
+            return
+
         config = {
             "model_path": Path(model_path),
             "conf": self.spin_auto_conf.value(),
             "iou": self.spin_auto_iou.value(),
             "device": self.cmb_auto_device.currentData(),
             "imgsz": self.cmb_auto_imgsz.currentData(),
+            "use_sam": use_sam,
+            "sam_model_path": sam_model_path,
+            "sam_models_dir": self.models_dir,
             "source_mode": source_mode,
             "local_dir": Path(local_dir) if local_dir else None,
             "local_recursive": local_recursive,
@@ -4585,10 +4966,10 @@ class MainWindow(QMainWindow):
             p_id = res.get("dest_project_id")
             proj_str = f" (Project #{p_id})" if p_id else ""
             self._on_autolabel_log(f"Successfully uploaded to CVAT Task #{t_id}{proj_str}!")
-            self.notify.push(
+            self.notify.add(
+                "success",
                 "Auto-Label Success",
                 f"Generated {total_ann} annotations and uploaded to CVAT Task #{t_id}!",
-                "success",
             )
             # Re-fetch tasks from CVAT to update tables
             try:
@@ -4599,10 +4980,11 @@ class MainWindow(QMainWindow):
                 pass
         else:
             json_p = res.get("json_path", "")
-            self.notify.push(
+            self.notify.add(
+                "success",
                 "Auto-Label Success",
                 f"Generated {total_ann} annotations saved to {Path(json_p).name}!",
-                "success",
+                {"type": "file", "path": json_p} if json_p else None,
             )
 
     def _on_autolabel_error(self, err_msg: str):
@@ -4611,7 +4993,7 @@ class MainWindow(QMainWindow):
         self.studio_mascot.set_state(DancingSvgMascot.STATE_ERROR)
         self.lbl_autolabel_status.setText(f"Error: {err_msg}")
         self._on_autolabel_log(f"ERROR: {err_msg}")
-        self.notify.push("Auto-Label Error", err_msg, "error")
+        self.notify.add("error", "Auto-Label Error", err_msg[:300])
         QMessageBox.critical(self, "Auto-Label Error", f"An error occurred during auto-labeling:\n\n{err_msg}")
 
     def _open_autolabel_dir(self):
